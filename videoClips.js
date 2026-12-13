@@ -91,6 +91,15 @@
 //   - v7b (review 10.12): only a missing "aspect" field means 9:16; an empty or any other value -> 400.
 //     Before a slot is released the engine answer must be about THIS job (engine id + request_id) and
 //     say "ready" / "failed" the same way the job ended here; "processing" waits, anything else holds.
+//
+// v8 (13.12, plan effects-user-choice v2): the user's choice "add special effects" (engine 6z16d).
+//   - Field "effects" not sent, or "false" = EXACTLY v7b: the same engine body (no "effects" field), the same
+//     job document (no new field).
+//   - "true" = the engine gets effects=1; the job stores effectsRequested: true. When the video is ready, the
+//     effects that went into the DELIVERED clip (engine field "effects") are stored as effectsApplied; an
+//     engine answer without a valid list -> effectsApplied: null (unknown).
+//   - Any other value ("1", "", "yes", ...) -> 400 BAD_EFFECTS, before any charge, document or engine call.
+//   - Credits, plans, formats, the 16:9 slot, refunds, emails and Storage do not change.
 // ============================================================
 
 export const VIDEO_CREDITS = { 5: 7, 8: 11 };
@@ -184,6 +193,13 @@ export function classifyAspect(size) {
   if (near(9 / 16)) return "9:16";
   if (near(1)) return "1:1";
   return "other";
+}
+
+// v8: what went into the delivered clip, from the engine view (6z16d). Only an array of short strings is trusted.
+export function readEffectsApplied(v) {
+  if (!Array.isArray(v) || v.length > 5) return null;
+  if (!v.every((e) => typeof e === "string" && e.length > 0 && e.length <= 40)) return null;
+  return v.slice();
 }
 
 // v7: the engine's provider record must be EXACTLY this shape to be trusted. Anything missing / wrong -> null.
@@ -490,6 +506,7 @@ export function registerVideoRoutes({
         videoHeight: saved.videoHeight,
         readyAtMs: now(),
         updatedAtMs: now(),
+        ...(job.effectsRequested === true ? { effectsApplied: readEffectsApplied(s.effects) } : {}), // v8
       };
       const out = { refunded: 0, newlyBlocked: false, manual: null, reason: "" };
 
@@ -978,6 +995,14 @@ export function registerVideoRoutes({
         return res.status(400).json({ error: LANDSCAPE_UNAVAILABLE_MSG, code: "VIDEO_FORMAT_UNAVAILABLE" });
       }
 
+      // v8: effects. Not sent = false, exactly v7b. A sent value must be exactly "true" or "false" - anything else
+      // -> 400 BAD_EFFECTS, before any charge, document or engine call.
+      const effectsSent = Object.prototype.hasOwnProperty.call(req.body || {}, "effects");
+      if (effectsSent && req.body.effects !== "true" && req.body.effects !== "false") {
+        return res.status(400).json({ error: "בחירת האפקטים לא תקינה", code: "BAD_EFFECTS" });
+      }
+      const effects = effectsSent && req.body.effects === "true";
+
       const people = req.body.people === "keep" ? "keep" : "remove";
       const voiceover = req.body.voiceover === undefined || req.body.voiceover === "" ? true : isTrue(req.body.voiceover);
       const source = req.body.source === "original" ? "original" : "background";
@@ -1049,6 +1074,7 @@ export function registerVideoRoutes({
           },
           aspect, // v7: the format that was ASKED (the delivered one is measured later)
           ...(landscape ? { slotId: `slot-${slotIdx}` } : {}),
+          ...(effects ? { effectsRequested: true } : {}), // v8: only when the user ticked the box
           engineId: null,
           refunded: false,
           createdAtMs: now(),
@@ -1086,6 +1112,7 @@ export function registerVideoRoutes({
         form.append("request_id", newJob.id);
         if (description) form.append("description", description);
         if (landscape) form.append("aspect", "16:9"); // v7: 9:16 sends no aspect - the same body as v6
+        if (effects) form.append("effects", "1");      // v8: no tick -> no field, the same body as v7b
 
         // v7 (16:9 only): the request is fully built; the LAST check runs now and the send follows at once.
         if (landscape) {
